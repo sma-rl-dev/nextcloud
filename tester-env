@@ -100,6 +100,284 @@ dav_put() {
         --data-binary @- "http://localhost:${PORT}/remote.php/dav/files/${SEED_ADMIN_USER}/$1" >/dev/null
 }
 
+# --- Alice trash-restore fixtures (scenario nextcloud-trashbin-restore-insufficient-space) ---
+ALICE_USER="alice"
+ALICE_PASS="alice12345"
+ALICE_QUOTA_LABEL="8 MB"
+ALICE_QUOTA_BYTES=8388608
+ALICE_ARCHIVE_NAME="client-archive.txt"
+ALICE_ARCHIVE_SIZE=4194304
+ALICE_EXPORT_NAME="obsolete-export.txt"
+ALICE_EXPORT_SIZE=6291456
+
+occ_exec() {
+    docker exec "${CONTAINER_NAME}" su -s /bin/bash www-data \
+        -c "php /var/www/html/occ $(printf '%q ' "$@")"
+}
+
+alice_dav() {
+    local method="$1"
+    local relpath="$2"
+    shift 2
+    curl -fsS -u "${ALICE_USER}:${ALICE_PASS}" -X "${method}" \
+        "http://localhost:${PORT}/remote.php/dav/${relpath}" "$@"
+}
+
+alice_live_children() {
+    alice_dav PROPFIND "files/${ALICE_USER}/" -H "Depth: 1" 2>/dev/null \
+        | grep -o '<d:href>[^<]*</d:href>' \
+        | sed -e 's#</\?d:href>##g' \
+        | sed -e "s#^/remote.php/dav/files/${ALICE_USER}/##" \
+        | sed -e '/^[[:space:]]*$/d' || true
+}
+
+seed_db_scalar() {
+    # $1 = SQL returning exactly one scalar cell (single quotes ok; no $ " or backticks).
+    docker exec -i "${CONTAINER_NAME}" su -s /bin/bash www-data -c "php" <<PHP_EOF
+<?php
+\$files = glob('/var/www/data/*.db');
+if (!\$files) { fwrite(STDERR, "no sqlite db in /var/www/data\n"); exit(1); }
+\$db = new PDO('sqlite:' . \$files[0]);
+\$r = \$db->query("$1");
+\$row = \$r->fetch(PDO::FETCH_NUM);
+echo (string)\$row[0];
+PHP_EOF
+}
+
+systemtags_propfind_body() {
+    printf '%s' '<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:display-name /><oc:id /></d:prop></d:propfind>'
+}
+
+systemtags_list_xml() {
+    curl -fsS -u "${SEED_ADMIN_USER}:${SEED_ADMIN_PASS}" -X PROPFIND -H "Depth: 1" \
+        -H "Content-Type: application/xml" --data-binary "$(systemtags_propfind_body)" \
+        "http://localhost:${PORT}/remote.php/dav/systemtags/"
+}
+
+seed_systemtags_preconditions() {
+    # Scenario nextcloud-systemtags-select-to-edit creates acme-confidential
+    # itself; a leftover from an earlier run would cause a duplicate-name
+    # conflict, so seed removes exactly that tag (and nothing else).
+    echo "==> Ensuring no leftover acme-confidential collaborative tag..."
+    tag_xml="$(systemtags_list_xml)"
+    tag_ids="$(printf '%s' "${tag_xml}" | grep -o '<d:href>[^<]*</d:href>' \
+        | sed -e 's#</\?d:href>##g' | grep -o '[0-9][0-9]*' || true)"
+    tag_names="$(printf '%s' "${tag_xml}" | grep -o '<oc:display-name>[^<]*</oc:display-name>' \
+        | sed -e 's#</\?oc:display-name>##g' || true)"
+    pasted="$(paste -d' ' <(printf '%s\n' "${tag_ids}") <(printf '%s\n' "${tag_names}"))"
+    while IFS=' ' read -r tag_id tag_name; do
+        [ -n "${tag_id}" ] || continue
+        if [ "${tag_name}" = "acme-confidential" ]; then
+            echo "    deleting leftover tag id ${tag_id} (acme-confidential)..."
+            curl -fsS -u "${SEED_ADMIN_USER}:${SEED_ADMIN_PASS}" -X DELETE \
+                "http://localhost:${PORT}/remote.php/dav/systemtags/${tag_id}/" >/dev/null
+        fi
+    done <<<"${pasted}"
+    echo "    collaborative tags clean."
+}
+
+verify_systemtags_preconditions() {
+    echo "==> Verifying systemtags preconditions..."
+    if ! occ_exec user:info "${SEED_ADMIN_USER}" | grep -q '^    - admin$'; then
+        echo "admin is not in the admin group" >&2
+        return 1
+    fi
+    echo "    admin has administrator rights."
+    enabled_apps2="$(occ_exec app:list | sed -n '/^Enabled:/,/^Disabled:/p')"
+    if ! printf '%s' "${enabled_apps2}" | grep -q 'systemtags'; then
+        echo "systemtags app not enabled" >&2
+        return 1
+    fi
+    echo "    systemtags app enabled."
+    tag_xml="$(systemtags_list_xml)"
+    if printf '%s' "${tag_xml}" | grep -q '<oc:display-name>acme-confidential</oc:display-name>'; then
+        echo "acme-confidential tag already exists; scenario creation would conflict" >&2
+        return 1
+    fi
+    echo "    no acme-confidential tag (scenario can create it)."
+    echo "==> systemtags preconditions verified."
+}
+
+seed_alice_trash_scenario() {
+    echo "==> Seeding alice trash-restore fixtures (deterministic)..."
+    # Trash must survive setup plus the scenario's later deletion of the live
+    # export: retention 'disabled' turns every expiration check into a no-op.
+    occ_exec config:system:set trashbin_retention_obligation --value=disabled >/dev/null
+    # Unlimited quota while provisioning so uploads/deletes are never blocked.
+    occ_exec user:setting "${ALICE_USER}" files quota default >/dev/null
+
+    echo "    clearing prior alice live content (skeleton/leftovers)..."
+    for child in $(alice_live_children); do
+        [ -n "${child}" ] || continue
+        alice_dav DELETE "files/${ALICE_USER}/${child}" >/dev/null
+        echo "    deleted live leftover: ${child}"
+    done
+    occ_exec versions:cleanup "${ALICE_USER}" >/dev/null 2>&1 || true
+    occ_exec trashbin:cleanup "${ALICE_USER}" >/dev/null 2>&1 || true
+
+    echo "    setting alice UI preferences (en, onboarding dismissed, deletion confirm)..."
+    occ_exec user:setting "${ALICE_USER}" core lang en >/dev/null
+    occ_exec user:setting "${ALICE_USER}" dashboard firstRun false >/dev/null
+    occ_exec user:setting "${ALICE_USER}" files show_dialog_deletion 1 >/dev/null
+
+    # Public-link policy preconditions (scenario
+    # nextcloud-sharing-password-checkbox-state): pin the fresh-install
+    # defaults explicitly so a later default drift fails loudly instead of
+    # silently changing scenario behaviour.
+    occ_exec config:app:set core shareapi_enabled --value=yes >/dev/null
+    occ_exec config:app:set core shareapi_allow_links --value=yes >/dev/null
+    occ_exec config:app:set core shareapi_enable_link_password_by_default --value=no >/dev/null
+    occ_exec config:app:set core shareapi_enforce_links_password --value=no >/dev/null
+    occ_exec config:app:set core shareapi_default_expire_date --value=no >/dev/null
+    occ_exec config:app:set core shareapi_enforce_expire_date --value=no >/dev/null
+
+    seed_tmpdir="$(cd "${SCRIPT_DIR}/../.." && pwd)/.work/tmp/alice-trash-seed-$$"
+    mkdir -p "${seed_tmpdir}"
+    # shellcheck disable=SC2064
+    trap "rm -rf '${seed_tmpdir}'" RETURN
+    # NOTE: `yes | head -c` always ends with SIGPIPE under `pipefail`; the
+    # `|| true` only quiets that. Exact byte sizes are asserted in verify.
+    yes 'CLIENT-ARCHIVE-2026 Acme Studio asset manifest record; retain for audit.' \
+        | head -c "${ALICE_ARCHIVE_SIZE}" >"${seed_tmpdir}/${ALICE_ARCHIVE_NAME}" || true
+    yes 'OBSOLETE-EXPORT-2026 legacy campaign rows superseded by Q3 metrics; safe to delete.' \
+        | head -c "${ALICE_EXPORT_SIZE}" >"${seed_tmpdir}/${ALICE_EXPORT_NAME}" || true
+
+    echo "    creating then normally deleting ${ALICE_ARCHIVE_NAME} (genuine trash entry)..."
+    alice_dav PUT "files/${ALICE_USER}/${ALICE_ARCHIVE_NAME}" \
+        --data-binary "@${seed_tmpdir}/${ALICE_ARCHIVE_NAME}" >/dev/null
+    alice_dav DELETE "files/${ALICE_USER}/${ALICE_ARCHIVE_NAME}" >/dev/null
+
+    echo "    creating live ${ALICE_EXPORT_NAME} (${ALICE_EXPORT_SIZE} bytes)..."
+    alice_dav PUT "files/${ALICE_USER}/${ALICE_EXPORT_NAME}" \
+        --data-binary "@${seed_tmpdir}/${ALICE_EXPORT_NAME}" >/dev/null
+
+    echo "    enforcing alice quota ${ALICE_QUOTA_LABEL} and rescanning..."
+    occ_exec user:setting "${ALICE_USER}" files quota "${ALICE_QUOTA_LABEL}" >/dev/null
+    occ_exec files:scan --quiet "${ALICE_USER}" >/dev/null 2>&1 || true
+    echo "    alice fixtures ready: live ${ALICE_EXPORT_NAME}=${ALICE_EXPORT_SIZE}B, trash ${ALICE_ARCHIVE_NAME}=${ALICE_ARCHIVE_SIZE}B."
+}
+
+verify_alice_trash_scenario() {
+    echo "==> Verifying alice trash-restore fixtures..."
+    retention="$(occ_exec config:system:get trashbin_retention_obligation)"
+    [ "${retention}" = "disabled" ] \
+        || { echo "trashbin_retention_obligation=${retention}, want disabled" >&2; return 1; }
+    echo "    retention disabled."
+    [ "$(occ_exec user:setting "${ALICE_USER}" core lang)" = "en" ] \
+        || { echo "alice lang not en" >&2; return 1; }
+    [ "$(occ_exec user:setting "${ALICE_USER}" dashboard firstRun)" = "false" ] \
+        || { echo "alice dashboard firstRun not dismissed" >&2; return 1; }
+    [ "$(occ_exec user:setting "${ALICE_USER}" files show_dialog_deletion)" = "1" ] \
+        || { echo "alice show_dialog_deletion not enabled" >&2; return 1; }
+    echo "    alice prefs stable (lang en, firstRun dismissed, deletion confirm on)."
+    enabled_apps="$(occ_exec app:list | sed -n '/^Enabled:/,/^Disabled:/p')"
+    if printf '%s' "${enabled_apps}" | grep -q firstrunwizard; then
+        echo "firstrunwizard must not be enabled" >&2
+        return 1
+    fi
+    if printf '%s' "${enabled_apps}" | grep -q files_external; then
+        echo "files_external must not be enabled (local personal storage only)" >&2
+        return 1
+    fi
+    echo "    no onboarding app, no external storage."
+    alice_info="$(occ_exec user:info "${ALICE_USER}")"
+    if printf '%s' "${alice_info}" | grep -q 'first_seen: never'; then
+        echo "alice never authenticated; skeleton would copy on first browser login" >&2
+        return 1
+    fi
+    for kv in '- free: 2097152' '- used: 6291456' '- quota: 8388608'; do
+        printf '%s' "${alice_info}" | grep -q "  ${kv}" \
+            || { echo "alice storage report missing '${kv}'" >&2; return 1; }
+    done
+    echo "    alice first login consumed (no skeleton on browser login); home quota report exact."
+
+    used="$(alice_dav PROPFIND "files/${ALICE_USER}/" -H "Depth: 0" \
+        | grep -o '<d:quota-used-bytes>[^<]*</d:quota-used-bytes>' \
+        | sed -e 's#</\?d:quota-used-bytes>##g')"
+    free="$(alice_dav PROPFIND "files/${ALICE_USER}/" -H "Depth: 0" \
+        | grep -o '<d:quota-available-bytes>[^<]*</d:quota-available-bytes>' \
+        | sed -e 's#</\?d:quota-available-bytes>##g')"
+    [ "${used}" = "${ALICE_EXPORT_SIZE}" ] \
+        || { echo "quota-used-bytes=${used}, want ${ALICE_EXPORT_SIZE}" >&2; return 1; }
+    [ "${free}" = "2097152" ] \
+        || { echo "quota-available-bytes=${free}, want 2097152" >&2; return 1; }
+    echo "    quota exact: used ${used}B, free ${free}B of ${ALICE_QUOTA_BYTES}B."
+
+    kids="$(alice_live_children)"
+    [ "${kids}" = "${ALICE_EXPORT_NAME}" ] \
+        || { echo "alice live children=[${kids}], want only ${ALICE_EXPORT_NAME}" >&2; return 1; }
+    expsize="$(alice_dav PROPFIND "files/${ALICE_USER}/${ALICE_EXPORT_NAME}" -H "Depth: 0" \
+        | grep -o '<d:getcontentlength>[^<]*</d:getcontentlength>' \
+        | sed -e 's#</\?d:getcontentlength>##g')"
+    [ "${expsize}" = "${ALICE_EXPORT_SIZE}" ] \
+        || { echo "${ALICE_EXPORT_NAME} size=${expsize}, want ${ALICE_EXPORT_SIZE}" >&2; return 1; }
+    if alice_dav PROPFIND "files/${ALICE_USER}/${ALICE_ARCHIVE_NAME}" -H "Depth: 0" >/dev/null 2>&1; then
+        echo "live ${ALICE_ARCHIVE_NAME} must not exist" >&2
+        return 1
+    fi
+    echo "    live root exact: only ${ALICE_EXPORT_NAME} (${expsize}B)."
+
+    trash_xml="$(alice_dav PROPFIND "trashbin/${ALICE_USER}/trash/" -H "Depth: 1")"
+    trash_names="$(printf '%s' "${trash_xml}" | grep -o '<d:href>[^<]*</d:href>' \
+        | sed -e 's#</\?d:href>##g' | sed -e "s#^/remote.php/dav/trashbin/${ALICE_USER}/trash/##" \
+        | sed -e '/^[[:space:]]*$/d' || true)"
+    [ "$(printf '%s\n' "${trash_names}" | wc -l)" = "1" ] \
+        || { echo "trash entries=[${trash_names}], want exactly one" >&2; return 1; }
+    case "${trash_names}" in
+        "${ALICE_ARCHIVE_NAME}".d*) ;;
+        *) echo "trash entry=${trash_names}, want ${ALICE_ARCHIVE_NAME}.d<ts>" >&2; return 1 ;;
+    esac
+    trashsize="$(printf '%s' "${trash_xml}" | grep -o '<d:getcontentlength>[^<]*</d:getcontentlength>' \
+        | sed -e 's#</\?d:getcontentlength>##g')"
+    [ "${trashsize}" = "${ALICE_ARCHIVE_SIZE}" ] \
+        || { echo "trash size=${trashsize}, want ${ALICE_ARCHIVE_SIZE}" >&2; return 1; }
+    echo "    trash exact: one entry ${trash_names} (${trashsize}B)."
+    trash_ts="$(printf '%s' "${trash_names}" | sed -e "s#^${ALICE_ARCHIVE_NAME}\\.d##")"
+    [ "$(seed_db_scalar "SELECT COUNT(*) FROM oc_files_trash WHERE user = 'alice' AND id = 'client-archive.txt'")" = "1" ] \
+        || { echo "oc_files_trash row missing/duplicated" >&2; return 1; }
+    [ "$(seed_db_scalar "SELECT COUNT(*) FROM oc_files_trash WHERE user = 'alice'")" = "1" ] \
+        || { echo "unexpected extra trash rows for alice" >&2; return 1; }
+    [ "$(seed_db_scalar "SELECT timestamp FROM oc_files_trash WHERE user = 'alice' AND id = 'client-archive.txt'")" = "${trash_ts}" ] \
+        || { echo "trash metadata timestamp does not match filecache entry" >&2; return 1; }
+    echo "    trash metadata/filecache consistent (single files_trash row, timestamp linked)."
+    [ "$(seed_db_scalar "SELECT COUNT(*) FROM oc_authtoken WHERE uid = 'alice'")" = "0" ] \
+        || { echo "alice has persistent auth tokens; fresh runs would not start signed out" >&2; return 1; }
+    curl -fsSL "http://localhost:${PORT}/login" | grep -q 'Login' \
+        || { echo "/login not reachable anonymously" >&2; return 1; }
+    echo "    fresh runs start signed out (no alice tokens, /login reachable)."
+    echo "==> alice fixtures verified."
+}
+
+verify_public_link_defaults() {
+    echo "==> Verifying public-link policy preconditions..."
+    [ "$(occ_exec config:app:get core shareapi_enabled)" = "yes" ] \
+        || { echo "shareapi_enabled not yes" >&2; return 1; }
+    [ "$(occ_exec config:app:get core shareapi_allow_links)" = "yes" ] \
+        || { echo "shareapi_allow_links not yes" >&2; return 1; }
+    # Effective policy through the same capabilities the Files UI consumes
+    # (Manager reads typed IAppConfig + lexicon defaults; seed pins explicit
+    # false so install-preset drift cannot silently enable policies).
+    caps="$(curl -fsS -u "${SEED_ADMIN_USER}:${SEED_ADMIN_PASS}" -H "OCS-APIRequest: true" \
+        "http://localhost:${PORT}/ocs/v2.php/cloud/capabilities?format=json")"
+    python3 -c '
+import json, sys
+pub = json.load(sys.stdin)["ocs"]["data"]["capabilities"]["files_sharing"]["public"]
+assert pub["enabled"] is True, pub
+assert pub["password"]["enforced"] is False, pub["password"]
+assert pub["password"]["askForOptionalPassword"] is False, pub["password"]
+assert pub["expire_date"]["enabled"] is False, pub["expire_date"]
+' <<<"${caps}" || { echo "public link capabilities not default-off: ${caps}" >&2; return 1; }
+    echo "    shareapi policy exact (links on, password default/enforce off, expiration off)."
+    for seed_path in "/Projects/Website-Redesign/launch-plan.md" "/Projects/budget-2026.txt"; do
+        shares="$(curl -fsS -u "${SEED_ADMIN_USER}:${SEED_ADMIN_PASS}" -H "OCS-APIRequest: true" \
+            "http://localhost:${PORT}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json&reshares=false&path=${seed_path}")"
+        printf '%s' "${shares}" | grep -q '"data":\[\]' \
+            || { echo "${seed_path} has pre-existing shares: ${shares}" >&2; return 1; }
+    done
+    echo "    launch-plan.md and budget-2026.txt start with zero shares."
+    echo "==> public-link preconditions verified."
+}
+
 cmd_seed() {
     echo "==> Seeding deterministic studio-team dataset..."
     seed_user "alice" "alice12345" "Alice Rivera"
@@ -152,6 +430,8 @@ EOF
     echo "==> Refreshing filecache for seed users..."
     docker exec "${CONTAINER_NAME}" su -s /bin/bash www-data \
         -c "php /var/www/html/occ files:scan --quiet admin alice bob" 2>/dev/null || true
+    seed_alice_trash_scenario
+    seed_systemtags_preconditions
     echo "==> Seed complete: users admin + alice + bob; 3 folders + 4 files in admin Files."
 }
 
@@ -184,6 +464,9 @@ cmd_verify() {
         return 1
     fi
     echo "==> launch-plan.md content stable."
+    verify_alice_trash_scenario
+    verify_public_link_defaults
+    verify_systemtags_preconditions
     echo "==> Verify passed. Nextcloud running at http://localhost:${PORT}/"
     echo "    Credentials: admin / admin12345, alice / alice12345, bob / bob12345"
 }
